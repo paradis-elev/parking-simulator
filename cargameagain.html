@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Parking Sim v14 - City Edition</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Segoe UI', sans-serif; }
+        canvas { display: block; }
+
+        /* UI Layer */
+        #ui-layer {
+            position: absolute; top: 10px; left: 10px;
+            pointer-events: none; user-select: none;
+        }
+        .hud {
+            background: rgba(10, 20, 30, 0.9); color: #fff;
+            padding: 15px; border-radius: 6px; border-left: 4px solid #00aaff;
+            width: 260px; font-size: 13px; box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+        }
+        .key { background: #334; padding: 2px 6px; border: 1px solid #556; border-radius: 4px; font-weight: bold; margin:1px; display:inline-block; }
+        
+        #dist-txt {
+            margin-top: 10px; padding-top: 5px; border-top: 1px solid #445;
+            font-size: 16px; font-weight: bold; color: #00aaff;
+        }
+
+        /* Gear Shifter UI */
+        #gear-ui {
+            position: absolute; bottom: 25px; right: 25px;
+            width: 90px; height: 90px;
+            background: radial-gradient(circle, #222, #000); 
+            border: 3px solid #fff; border-radius: 50%;
+            display: flex; justify-content: center; align-items: center;
+            font-size: 45px; font-weight: 900; color: red;
+            box-shadow: 0 0 20px rgba(255, 0, 0, 0.4);
+        }
+
+        /* Overlays */
+        #overlay-win, #overlay-crash {
+            display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.92); z-index: 100;
+            flex-direction: column; justify-content: center; align-items: center;
+        }
+        
+        #btn-next {
+            padding: 15px 50px; font-size: 22px; background: #00aaff; color: #000;
+            border: none; border-radius: 5px; cursor: pointer; font-weight: bold; margin-top:20px;
+            transition: 0.2s;
+        }
+        #btn-next:hover { background: #fff; transform: scale(1.05); }
+
+        .big-txt { font-size: 50px; font-weight: 900; margin-bottom: 10px; }
+    </style>
+</head>
+<body>
+
+<div id="ui-layer">
+    <div class="hud">
+        <div style="font-size:18px; color:#00aaff; margin-bottom:8px; font-weight:bold;">CITY PARKING - LVL <span id="lvl-num">1</span></div>
+        <div><span class="key">Q</span> <span class="key">E</span> Schimbator (R, N, 1, 2)</div>
+        <div><span class="key">W</span> <span class="key">S</span> Acceleratie / Frana</div>
+        <div><span class="key">C</span> Camera (Interior Fix)</div>
+        <div style="color:#889; margin-top:5px;">*Parcheaza intre liniile albe fara sa atingi vecinii!</div>
+        <div id="dist-txt">Distanta: -- m</div>
+    </div>
+</div>
+
+<div id="gear-ui">N</div>
+
+<div id="overlay-crash">
+    <div class="big-txt" style="color:red;">ACCIDENT!</div>
+    <div style="color:#fff; font-size:20px;">Ai lovit ceva. Apasa <span class="key">R</span></div>
+</div>
+
+<div id="overlay-win">
+    <div class="big-txt" style="color:#00ff00;">PARCARE REUSITA!</div>
+    <button id="btn-next">URMATORUL NIVEL &gt;</button>
+</div>
+
+<script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+
+    // --- CONFIGURARE ---
+    let scene, camera, renderer;
+    let car, wheels=[], steerWheel, gearStick;
+    let obstacles = []; // Tot ce are coliziune (cladiri, masini parcate)
+    let targetMesh;     // Zona verde
+
+    // State
+    let level = 1;
+    let gear = 1; 
+    const GEAR_NAMES = ['R', 'N', '1', '2'];
+    let speed = 0;
+    let steering = 0;
+    let camMode = 0; // 0=TPS, 1=Interior
+    let isGameOver = false;
+    let isWon = false;
+
+    const keys = {w:false, s:false, a:false, d:false};
+    const CFG = { accel: 0.01, brake: 0.03, friction: 0.96, maxSteer: 0.6 };
+
+    init();
+
+    function init() {
+        // Scene Setup
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x111122); // Cer de noapte urbana
+        scene.fog = new THREE.Fog(0x111122, 40, 200);
+
+        camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        // Lighting
+        const amb = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(amb);
+        const moon = new THREE.DirectionalLight(0xaaccff, 0.8);
+        moon.position.set(-50, 100, -50);
+        moon.castShadow = true;
+        moon.shadow.mapSize.width = 2048; moon.shadow.mapSize.height = 2048;
+        scene.add(moon);
+        // Street light simulation
+        const spot = new THREE.SpotLight(0xffaa00, 1000);
+        spot.position.set(20, 40, 20);
+        scene.add(spot);
+
+        createPlayerCar();
+        startLevel(1);
+        
+        setupEvents();
+        animate();
+    }
+
+    // --- CAR CREATION (High Detail) ---
+    function createPlayerCar() {
+        car = new THREE.Group();
+        
+        const paint = new THREE.MeshStandardMaterial({ color: 0x0077cc, roughness: 0.3, metalness: 0.6 });
+        const glass = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.0, metalness: 0.9 });
+        const plastic = new THREE.MeshStandardMaterial({ color: 0x222222 });
+
+        // Body
+        const chassis = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.65, 4.6), paint);
+        chassis.position.y = 0.65; chassis.castShadow = true;
+        car.add(chassis);
+        
+        const top = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.55, 2.3), glass);
+        top.position.set(0, 1.25, -0.3); top.castShadow = true;
+        car.add(top);
+
+        // Lights
+        const hl = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.15, 0.1), new THREE.MeshBasicMaterial({color:0xffffff}));
+        hl.position.set(0, 0.7, -2.31); car.add(hl);
+        const tl = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.15, 0.1), new THREE.MeshBasicMaterial({color:0xff0000}));
+        tl.position.set(0, 0.7, 2.31); car.add(tl);
+
+        // INTERIOR
+        const interior = new THREE.Group();
+        interior.position.set(0, 0.9, -0.4);
+        
+        const dash = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.4, 0.6), plastic);
+        dash.position.set(0, 0.1, -0.6); interior.add(dash);
+
+        // Steering Wheel
+        steerWheel = new THREE.Mesh(new THREE.TorusGeometry(0.25, 0.04, 8, 16), new THREE.MeshStandardMaterial({color:0x555555}));
+        steerWheel.position.set(-0.4, 0.4, -0.5);
+        steerWheel.rotation.x = -0.4;
+        interior.add(steerWheel);
+
+        // Gear Stick (Visible forward)
+        gearStick = new THREE.Group();
+        gearStick.position.set(0.2, 0, -0.1);
+        const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.02,0.35), new THREE.MeshStandardMaterial({color:0xcccccc}));
+        stick.position.y = 0.175;
+        const knob = new THREE.Mesh(new THREE.SphereGeometry(0.06), new THREE.MeshStandardMaterial({color:0xff3333}));
+        knob.position.y = 0.35;
+        gearStick.add(stick); gearStick.add(knob);
+        interior.add(gearStick);
+
+        car.add(interior);
+
+        // Wheels
+        const wGeo = new THREE.CylinderGeometry(0.4,0.4,0.3,16);
+        const wMat = new THREE.MeshStandardMaterial({color:0x111111});
+        function addW(x,z) {
+            const m = new THREE.Mesh(wGeo, wMat); m.rotation.z=Math.PI/2; m.castShadow=true;
+            const p = new THREE.Group(); p.position.set(x,0.4,z); p.add(m);
+            car.add(p); wheels.push(p);
+        }
+        addW(1.1,-1.5); addW(-1.1,-1.5); addW(1.1,1.5); addW(-1.1,1.5);
+
+        scene.add(car);
+    }
+
+    // --- CITY & LEVEL GENERATOR ---
+    function startLevel(lvl) {
+        // Reset UI
+        document.getElementById('lvl-num').innerText = lvl;
+        document.getElementById('overlay-win').style.display = 'none';
+        document.getElementById('overlay-crash').style.display = 'none';
+        isGameOver = false; isWon = false;
+        speed = 0; steering = 0; gear = 1; updateGearUI();
+        car.position.set(0,0,0); car.rotation.set(0,0,0);
+
+        // Clear Old
+        const oldEnv = scene.getObjectByName('env');
+        if(oldEnv) scene.remove(oldEnv);
+        obstacles = [];
+
+        const env = new THREE.Group(); env.name = 'env';
+
+        // 1. Ground (Asfalt)
+        const size = 300;
+        const floor = new THREE.Mesh(new THREE.PlaneGeometry(size, size), new THREE.MeshStandardMaterial({color:0x222222, roughness:0.8}));
+        floor.rotation.x = -Math.PI/2; floor.receiveShadow = true;
+        env.add(floor);
+
+        // 2. Cladiri (City Blocks)
+        // Generam blocuri pe margini
+        const buildColors = [0x444444, 0x555566, 0x333344];
+        
+        function addBuilding(x, z, w, d, h) {
+            const geo = new THREE.BoxGeometry(w, h, d);
+            const mat = new THREE.MeshStandardMaterial({color: buildColors[Math.floor(Math.random()*buildColors.length)]});
+            const b = new THREE.Mesh(geo, mat);
+            b.position.set(x, h/2, z);
+            b.castShadow = true; b.receiveShadow = true;
+            env.add(b);
+            obstacles.push(new THREE.Box3().setFromObject(b));
+            
+            // Windows simulation (strips)
+            const winGeo = new THREE.PlaneGeometry(w-1, h-2);
+            const winMat = new THREE.MeshBasicMaterial({color:0xffffaa, opacity:0.3, transparent:true});
+            // Simplificat: nu adaugam ferestre pt performanta, dar forma e acolo
+        }
+
+        // Ziduri de blocuri in jur
+        addBuilding(0, -70, 150, 20, 40); // Spate
+        addBuilding(-60, 0, 20, 120, 30); // Stanga
+        addBuilding(60, 0, 20, 120, 35); // Dreapta
+        
+        // 3. Parcare (Linii si Masini)
+        // Definim randuri de parcare
+        // Slot size: 3.5m latime, 7m lungime
+        
+        const slotW = 4.0;
+        const slotL = 8.0;
+        const rowZ = -25 - (lvl * 10); // Randul tinta e mai departe cu fiecare nivel
+
+        // Generam un rand de parcare cu 10 locuri
+        // Alegem un index random sa fie gol (Target)
+        const totalSlots = 10;
+        const targetSlotIdx = Math.floor(Math.random() * totalSlots);
+        const startX = -((totalSlots * slotW) / 2);
+
+        for(let i=0; i<totalSlots; i++) {
+            const slotX = startX + (i * slotW) + slotW/2;
+            
+            // Desenam Liniile Albe
+            const lineGeo = new THREE.PlaneGeometry(0.15, slotL);
+            const lineMat = new THREE.MeshBasicMaterial({color:0xffffff});
+            
+            const l1 = new THREE.Mesh(lineGeo, lineMat);
+            l1.rotation.x = -Math.PI/2; l1.position.set(slotX - slotW/2, 0.02, rowZ);
+            env.add(l1);
+            
+            // Daca e ultimul, punem si linia din dreapta
+            if(i === totalSlots - 1) {
+                const l2 = new THREE.Mesh(lineGeo, lineMat);
+                l2.rotation.x = -Math.PI/2; l2.position.set(slotX + slotW/2, 0.02, rowZ);
+                env.add(l2);
+            }
+
+            // Verifica daca e locul liber sau ocupat
+            if(i === targetSlotIdx) {
+                // --- TARGET GREEN ZONE ---
+                const tGeo = new THREE.PlaneGeometry(slotW-0.4, slotL-0.4);
+                targetMesh = new THREE.Mesh(tGeo, new THREE.MeshBasicMaterial({color:0x00ff00, transparent:true, opacity:0.3}));
+                targetMesh.rotation.x = -Math.PI/2;
+                targetMesh.position.set(slotX, 0.03, rowZ);
+                env.add(targetMesh);
+                
+                // Bordura spate
+                const kb = new THREE.Mesh(new THREE.BoxGeometry(slotW, 0.3, 0.3), new THREE.MeshStandardMaterial({color:0xdddddd}));
+                kb.position.set(slotX, 0.15, rowZ - slotL/2);
+                env.add(kb);
+                obstacles.push(new THREE.Box3().setFromObject(kb));
+
+            } else {
+                // --- PARKING OBSTACLE CAR ---
+                // Punem masina doar daca nivelul e destul de mare sau random
+                if(Math.random() > 0.1) { 
+                    createDummyCar(slotX, rowZ, env);
+                }
+            }
+        }
+        
+        // Generam inca un rand de masini in spatele jucatorului pt a crea un "culoar"
+        // Sa zicem la Z = 15
+        if(lvl >= 2) {
+             for(let i=0; i<totalSlots; i+=2) { // Mai rar
+                const slotX = startX + (i * slotW) + slotW/2;
+                createDummyCar(slotX, 15, env, true); // Rotit
+             }
+        }
+
+        scene.add(env);
+    }
+
+    function createDummyCar(x, z, env, rotated=false) {
+        const grp = new THREE.Group();
+        const colors = [0xaa0000, 0x00aa00, 0xdddd00, 0xaaaaaa, 0x222222];
+        const col = colors[Math.floor(Math.random()*colors.length)];
+        
+        const body = new THREE.Mesh(new THREE.BoxGeometry(2, 0.7, 4.4), new THREE.MeshStandardMaterial({color:col}));
+        body.position.y = 0.65; body.castShadow=true;
+        grp.add(body);
+        
+        const top = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.5, 2.2), new THREE.MeshStandardMaterial({color:0x111111}));
+        top.position.set(0, 1.25, -0.2);
+        grp.add(top);
+
+        grp.position.set(x, 0, z);
+        // Masinile parcate stau cu fata sau spatele
+        grp.rotation.y = rotated ? Math.PI/2 : (Math.random()>0.5 ? 0 : Math.PI);
+        
+        env.add(grp);
+        obstacles.push(new THREE.Box3().setFromObject(grp));
+    }
+
+    // --- PHYSICS ---
+    function updatePhysics() {
+        if(isGameOver || isWon) return;
+
+        // Engine
+        let force = 0; let maxS = 0;
+        if(gear===0) { maxS=-0.25; if(keys.w) force=-CFG.accel; }
+        if(gear===2) { maxS=0.35; if(keys.w) force=CFG.accel; }
+        if(gear===3) { maxS=0.65; if(keys.w) force=CFG.accel; }
+
+        if(keys.s) {
+            if(speed>0) speed-=CFG.brake; else if(speed<0) speed+=CFG.brake;
+            if(Math.abs(speed)<0.03) speed=0;
+        } else {
+            speed += force; speed *= CFG.friction;
+        }
+        if(gear>1 && speed>maxS) speed=maxS;
+        if(gear===0 && speed<maxS) speed=maxS;
+
+        // Steer
+        let ts = 0;
+        if(keys.a) ts=CFG.maxSteer; if(keys.d) ts=-CFG.maxSteer;
+        steering += (ts-steering)*0.1;
+
+        if(Math.abs(speed)>0.001) {
+            car.translateZ(-speed);
+            car.rotation.y += steering*speed*0.22 * (gear===0 ? -1 : 1);
+        }
+
+        // Visuals
+        wheels.forEach(w=>w.rotation.y=steering);
+        if(steerWheel) steerWheel.rotation.z = steering*2.5;
+        if(gearStick) {
+            let rx = gear===0 ? -0.4 : (gear>1?0.4:0);
+            gearStick.rotation.x += (rx - gearStick.rotation.x)*0.15;
+        }
+
+        // Collisions
+        const box = new THREE.Box3().setFromObject(car);
+        box.expandByScalar(-0.4);
+        for(let obs of obstacles) {
+            if(box.intersectsBox(obs)) {
+                isGameOver = true;
+                document.getElementById('overlay-crash').style.display='flex';
+                speed=0;
+            }
+        }
+
+        // Win Condition (Distanta)
+        const carP = new THREE.Vector3(); car.getWorldPosition(carP);
+        const tarP = new THREE.Vector3(); targetMesh.getWorldPosition(tarP);
+        const dist = Math.hypot(carP.x-tarP.x, carP.z-tarP.z);
+        
+        document.getElementById('dist-txt').innerText = "Distanta: " + dist.toFixed(1) + "m";
+        
+        if(dist < 3.5) {
+            targetMesh.material.color.setHex(0xffff00); // Yellow Warning
+            if(Math.abs(speed) < 0.02) {
+                isWon = true;
+                document.getElementById('overlay-win').style.display='flex';
+            }
+        } else {
+            targetMesh.material.color.setHex(0x00ff00);
+        }
+    }
+
+    function updateCamera() {
+        let tp = new THREE.Vector3();
+        let lp = new THREE.Vector3();
+        if(camMode===0) {
+            tp.set(0, 10, 16).applyMatrix4(car.matrixWorld);
+            lp.copy(car.position);
+            camera.position.lerp(tp, 0.1);
+            camera.lookAt(lp);
+        } else {
+            // Interior Fix - fara Lerp mare pt a evita lagul
+            tp.set(-0.35, 1.45, 0.2).applyMatrix4(car.matrixWorld);
+            lp.set(0, 0.7, -10).applyMatrix4(car.matrixWorld);
+            camera.position.lerp(tp, 0.5); // Rigid
+            camera.lookAt(lp);
+        }
+    }
+
+    function updateGearUI() {
+        const el = document.getElementById('gear-ui');
+        el.innerText = GEAR_NAMES[gear];
+        el.style.color = gear===1?'red':(gear===0?'#fff':'#00ff00');
+    }
+
+    function setupEvents() {
+        window.addEventListener('keydown', e => {
+            const k=e.key.toLowerCase();
+            if(keys.hasOwnProperty(k)) keys[k]=true;
+            if(k==='q'&&gear>0) {gear--; updateGearUI();}
+            if(k==='e'&&gear<3) {gear++; updateGearUI();}
+            if(k==='c') camMode=1-camMode;
+            if(k==='r') startLevel(level);
+        });
+        window.addEventListener('keyup',e=>{if(keys.hasOwnProperty(e.key.toLowerCase()))keys[e.key.toLowerCase()]=false;});
+        document.getElementById('btn-next').addEventListener('click', ()=> {level++; startLevel(level);});
+        window.addEventListener('resize', ()=>{
+            camera.aspect=window.innerWidth/window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth,window.innerHeight);
+        });
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        updatePhysics();
+        updateCamera();
+        renderer.render(scene, camera);
+    }
+</script>
+</body>
+</html>
